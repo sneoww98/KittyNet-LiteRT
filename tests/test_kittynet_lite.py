@@ -3,6 +3,7 @@ import tarfile
 from pathlib import Path
 import numpy as np
 import torch
+import torch.nn as nn
 
 from kittynet.config import (
     ModelConfig, WINDOW_FRAMES, COARSE_FRAMES, N_MELS,
@@ -11,12 +12,12 @@ from kittynet.config import (
 from kittynet.model import KittyNetLite, count_parameters
 from kittynet.mel import compute_log_mel, pack_mel_uint8, unpack_mel_uint8, augment_soundcloud_audio, time_stretch_simple
 from kittynet.synthetic import generate_synthetic_track
-from kittynet.losses import MultiTaskLoss, beat_f_measure, smoothed_tempo_stability
+from kittynet.losses import MultiTaskLoss
 from kittynet.dataset import deterministic_split, times_to_soft_targets, write_sample_to_tar, ShardMultiTaskDataset
 from kittynet.teachers import (
     detect_key_24, collect_row_tags, encode_style_tags,
-    ScnetOnnxTeacher, LinkSegOnnxTeacher, build_linkseg_htk_mel_filterbank,
-    compute_drop_curve_from_activity,
+    HdemucsTorchTeacher, ScnetOnnxTeacher, LinkSegOnnxTeacher,
+    build_linkseg_htk_mel_filterbank, compute_drop_curve_from_activity,
 )
 
 
@@ -24,6 +25,30 @@ class _FakeIO:
     def __init__(self, name, shape):
         self.name = name
         self.shape = shape
+
+
+class _FakeHdemucsModel(nn.Module):
+    """Real PyTorch module returning [B, 4, 2, L] in HDemucs order [drums, bass, other, vocals]."""
+    sources = ["drums", "bass", "other", "vocals"]
+
+    def __init__(self, return_zeros=False):
+        super().__init__()
+        self.return_zeros = return_zeros
+        self.calls = 0
+
+    def forward(self, x):
+        self.calls += 1
+        B, C, L = x.shape
+        assert C == 2, f"Expected stereo [B,2,L], got {x.shape}"
+        if self.return_zeros:
+            return torch.zeros((B, 4, 2, L), dtype=x.dtype, device=x.device)
+        # Scale proportionally to input so quiet intro -> loud drop dynamics are preserved!
+        out = torch.zeros((B, 4, 2, L), dtype=x.dtype, device=x.device)
+        out[:, 0] = x * 0.45  # drums
+        out[:, 1] = x * 0.40  # bass
+        out[:, 2] = x * 0.15  # other
+        out[:, 3] = x * 0.10  # vocals
+        return out
 
 
 class _FakeScnetSession:
@@ -37,15 +62,14 @@ class _FakeScnetSession:
     def run(self, _out_names, feed):
         x = feed["mix_spec"]
         self.last_input_shape = x.shape
-        assert x.shape == (1, 4, 2049, 476), f"Bad SCNet shape: {x.shape}"
+        assert x.shape == (1, 4, 2049, 476)
         if self.return_zeros:
             return [np.zeros((1, 4, 4, 2049, 476), dtype=np.float32)]
-        # Split input energy across 4 stems so output is realistic & non-zero
         out = np.zeros((1, 16, 2049, 476), dtype=np.float32)
-        out[0, 0:4] = x[0] * 0.35   # drums
-        out[0, 4:8] = x[0] * 0.30   # bass
-        out[0, 8:12] = x[0] * 0.20  # other
-        out[0, 12:16] = x[0] * 0.50 # vocals
+        out[0, 0:4] = x[0] * 0.35
+        out[0, 4:8] = x[0] * 0.30
+        out[0, 8:12] = x[0] * 0.20
+        out[0, 12:16] = x[0] * 0.50
         return [out]
 
 
@@ -63,13 +87,12 @@ class _FakeLinkSegSession:
         x = feed["mel"]
         self.last_input_shape = x.shape
         n = x.shape[0]
-        assert x.shape == (n, 1, 64, 64), f"Bad LinkSeg shape: {x.shape}"
-        assert np.all(np.isfinite(x))
+        assert x.shape == (n, 1, 64, 64) and np.all(np.isfinite(x))
         bound = np.zeros(n - 1, dtype=np.float32)
         bound[n // 2] = 0.9
         logits = np.zeros((n, 7), dtype=np.float32)
-        logits[: n // 2, 3] = 5.0  # intro
-        logits[n // 2 :, 2] = 5.0  # chorus
+        logits[: n // 2, 3] = 5.0
+        logits[n // 2 :, 2] = 5.0
         return [bound, logits]
 
 
@@ -98,6 +121,31 @@ def test_model_shapes_and_exact_params():
     assert isinstance(tup, tuple) and len(tup) == 8
 
 
+def test_hdemucs_teacher_multichunk_drop_and_fail_closed():
+    # 22 seconds @ 22 050 Hz: quiet 10s intro (amp 0.05) -> loud 12s drop (amp 0.80)
+    sr = 22050
+    t = np.arange(sr * 22, dtype=np.float32) / sr
+    wave = np.sin(2 * np.pi * 110.0 * t).astype(np.float32)
+    wave[: sr * 10] *= 0.05
+    wave[sr * 10 :] *= 0.80
+
+    fake_ok = _FakeHdemucsModel(return_zeros=False)
+    teacher = HdemucsTorchTeacher(device="cpu", batch_size=2, model=fake_ok)
+    act = teacher.extract_activity_5fps(wave, sr, target_frames=110)
+    assert act is not None and act.shape == (110, 4)
+    assert fake_ok.calls == 2  # 3 chunks (10s+10s+2s) batched at batch_size=2 -> 2 forward calls
+    # Drop transition must be preserved: quiet intro bass/drums < 0.2, loud drop > 0.75
+    assert float(np.mean(act[5:40, 1])) < 0.20, f"Intro bass too loud: {np.mean(act[5:40, 1])}"
+    assert float(np.mean(act[60:100, 1])) > 0.75, f"Drop bass too quiet: {np.mean(act[60:100, 1])}"
+    drp = compute_drop_curve_from_activity(act)
+    assert float(np.max(drp[45:58])) > 0.5, f"Drop peak missed near t=10s: max={np.max(drp[45:58])}"
+
+    # Zero output MUST fail closed
+    fake_zero = _FakeHdemucsModel(return_zeros=True)
+    t_zero = HdemucsTorchTeacher(device="cpu", batch_size=2, model=fake_zero)
+    assert t_zero.extract_activity_5fps(wave, sr, target_frames=110) is None
+
+
 def test_scnet_teacher_4d_and_zero_fail_closed():
     rng = np.random.default_rng(7)
     syn = generate_synthetic_track(rng, duration_sec=12.0)
@@ -108,7 +156,6 @@ def test_scnet_teacher_4d_and_zero_fail_closed():
     assert fake_ok.last_input_shape == (1, 4, 2049, 476)
     assert act is not None and act.shape == (60, 4) and float(np.max(act)) > 0.1
 
-    # Zero output MUST fail closed (return None, NEVER mark has_activity=True!)
     fake_zero = _FakeScnetSession(return_zeros=True)
     t_zero = ScnetOnnxTeacher(session=fake_zero)
     assert t_zero.extract_activity_5fps(syn["audio"], 22050, target_frames=60) is None
@@ -125,7 +172,7 @@ def test_linkseg_teacher_4d_shape_and_decoding():
     sec_cls, bnd = teacher.extract_sections_5fps(syn["audio"], 22050, syn["beat_times"], target_frames=60)
     assert fake_ls.last_input_shape[1:] == (1, 64, 64)
     assert sec_cls is not None and sec_cls.shape == (60,)
-    assert int(sec_cls[5]) == 3 and int(sec_cls[-5]) == 2  # intro -> chorus
+    assert int(sec_cls[5]) == 3 and int(sec_cls[-5]) == 2
     assert float(np.max(bnd)) >= 0.85
 
 
@@ -133,8 +180,7 @@ def test_jamendo_tags_and_key_detector():
     row = {"genres": ["electronic", "hiphop"], "instruments": ["synthesizer"], "moods": ["dark", "energetic"]}
     tags = collect_row_tags(row)
     assert len(tags) == 5 and "genre:electronic" in tags and "inst:synthesizer" in tags and "mood:dark" in tags
-    vec = encode_style_tags(tags)
-    assert vec.sum() >= 4.0
+    assert encode_style_tags(tags).sum() >= 4.0
 
     sr = 22050
     t = np.arange(sr * 5, dtype=np.float64) / sr
@@ -186,8 +232,9 @@ def test_epoch_rng_and_multitask_backward():
 if __name__ == "__main__":
     test_section_labels_match_app_order()
     test_model_shapes_and_exact_params()
+    test_hdemucs_teacher_multichunk_drop_and_fail_closed()
     test_scnet_teacher_4d_and_zero_fail_closed()
     test_linkseg_teacher_4d_shape_and_decoding()
     test_jamendo_tags_and_key_detector()
     test_epoch_rng_and_multitask_backward()
-    print("[ALL V3 UNIT TESTS PASSED]")
+    print("[ALL V6 UNIT TESTS PASSED]")

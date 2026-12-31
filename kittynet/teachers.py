@@ -1,11 +1,11 @@
 """
-Real 5-in-1 teacher wrappers for Stage 1 labeling on Kaggle GPU, matching KittyTune's
-Android ONNX frontends byte-for-byte:
+Real 5-in-1 teacher wrappers for Stage 1 labeling on Kaggle GPU:
   1. BeatThisTeacher      — Beat This! final0 (MIT), dbn=False (no madmom)
-  2. ScnetOnnxTeacher     — SCNet ONNX [1, 4, 2049, 476] rectangular complex STFT -> 16 planes (MIT, SCNet#35)
-  3. LinkSegOnnxTeacher   — LinkSeg ONNX [N, 1, 64, 64] HTK unit-peak 64-mel patches (CC BY 4.0)
-  4. detect_key_24        — Pure-math FFT-8192 Temperley key detector (MIT)
-  5. encode_style_tags    — Deterministic 195-dim multi-hot encoder merging genres + instruments + moods + tags
+  2. HdemucsTorchTeacher  — Fast native PyTorch GPU HDemucs (MIT, torchaudio/demucs) -> 5 fps 4-stem activity + drops
+  3. ScnetOnnxTeacher     — SCNet ONNX [1, 4, 2049, 476] rectangular complex STFT -> 16 planes (MIT, SCNet#35)
+  4. LinkSegOnnxTeacher   — LinkSeg ONNX [N, 1, 64, 64] HTK unit-peak 64-mel patches (CC BY 4.0)
+  5. detect_key_24        — Pure-math FFT-8192 Temperley key detector (MIT)
+  6. encode_style_tags    — Deterministic 195-dim multi-hot encoder merging genres + instruments + moods + tags
 """
 import hashlib
 import math
@@ -162,26 +162,191 @@ class BeatThisTeacher:
         return np.asarray(beats, dtype=np.float32), np.asarray(downbeats, dtype=np.float32)
 
 
+class HdemucsTorchTeacher:
+    """
+    Fast native PyTorch GPU 4-stem teacher (MIT license):
+    - Uses `torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS` (or `demucs` htdemucs fallback).
+    - Runs natively on CUDA T4 without onnxruntime cuDNN failures (~2-4s per full song vs ~100s on CPU).
+    - Batches 10-second chunks (441 000 samples = exact 50 frames @ 5 fps) with OOM fallback to batch=1.
+    - Produces 5 fps `[vocal, bass, drums, other]` activity using track-wide 95th-percentile
+      bass/drums loudness normalization so quiet-intro -> loud-drop transitions are preserved cleanly.
+    - Fails closed (returns None) on all-zero output.
+    """
+    TARGET_SR = 44100
+    FRAME_SAMPLES = 8820       # 200 ms @ 44 100 Hz = exact 5 fps
+    FRAMES_PER_SEG = 50        # 10.0 seconds per chunk
+    SEGMENT_SAMPLES = FRAME_SAMPLES * FRAMES_PER_SEG  # 441 000
+
+    def __init__(self, device: str = "cuda", batch_size: int = 4, model=None, sources=None):
+        import torch
+
+        self.device = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
+        self.batch_size = max(1, int(batch_size))
+        self.backend_name = "hdemucs_custom"
+
+        if model is not None:
+            self.model = model.to(self.device).eval()
+            src_list = list(sources or getattr(model, "sources", ["drums", "bass", "other", "vocals"]))
+        else:
+            loaded = None
+            src_list = None
+            try:
+                import torchaudio
+                bundle = torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS
+                loaded = bundle.get_model().to(self.device).eval()
+                src_list = list(getattr(loaded, "sources", ["drums", "bass", "other", "vocals"]))
+                self.backend_name = "torchaudio_hdemucs(MIT)"
+            except Exception as e_ta:
+                try:
+                    from demucs.pretrained import get_model
+                    loaded = get_model("htdemucs").to(self.device).eval()
+                    src_list = list(getattr(loaded, "sources", ["drums", "bass", "other", "vocals"]))
+                    self.backend_name = "demucs_htdemucs(MIT)"
+                except Exception as e_dm:
+                    raise RuntimeError(
+                        f"Failed to load PyTorch HDemucs teacher. torchaudio error: {e_ta}; demucs error: {e_dm}"
+                    ) from e_dm
+            self.model = loaded
+
+        src_norm = [s.lower() for s in src_list]
+        try:
+            # Map model stems -> KittyNet order [vocal, bass, drums, other]
+            self.stem_map = [
+                src_norm.index("vocals"),
+                src_norm.index("bass"),
+                src_norm.index("drums"),
+                src_norm.index("other"),
+            ]
+        except ValueError as e:
+            raise ValueError(f"Expected 4 stems (drums/bass/other/vocals), got {src_list}") from e
+
+    def _run_batch(self, batch_np: np.ndarray, means: np.ndarray, stds: np.ndarray) -> np.ndarray:
+        """Runs [B, 2, SEGMENT_SAMPLES] through HDemucs on GPU and returns 5 fps RMS [B, 4, 50]."""
+        import torch
+
+        def _forward(x_np, m_np, s_np):
+            x_t = torch.from_numpy(x_np).to(self.device, non_blocking=True)
+            m_t = torch.from_numpy(m_np).to(self.device).view(-1, 1, 1, 1)
+            s_t = torch.from_numpy(s_np).to(self.device).view(-1, 1, 1, 1)
+            with torch.inference_mode():
+                out = self.model(x_t)  # [B, 4, 2, L]
+                out = out * s_t
+                mono_stems = out.mean(dim=2)  # [B, 4, L]
+                # Reorder to [vocal, bass, drums, other] and compute exact 200ms RMS on GPU
+                mono_stems = mono_stems[:, self.stem_map, :]
+                B = mono_stems.shape[0]
+                frames = mono_stems.view(B, NUM_STEMS, self.FRAMES_PER_SEG, self.FRAME_SAMPLES)
+                rms = torch.sqrt(torch.clamp(torch.mean(frames * frames, dim=-1), min=0.0))
+            return rms.float().cpu().numpy()
+
+        try:
+            return _forward(batch_np, means, stds)
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower() and len(batch_np) > 1:
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                self.batch_size = 1
+                parts = [_forward(batch_np[i : i + 1], means[i : i + 1], stds[i : i + 1]) for i in range(len(batch_np))]
+                return np.concatenate(parts, axis=0)
+            raise
+
+    def extract_activity_5fps(self, mono: np.ndarray, sr: int, target_frames: int):
+        x = np.asarray(mono, dtype=np.float32)
+        if len(x) < 4096 or target_frames <= 0:
+            return None
+        if sr != self.TARGET_SR:
+            g = math.gcd(int(sr), self.TARGET_SR)
+            x = signal.resample_poly(x, self.TARGET_SR // g, int(sr) // g).astype(np.float32)
+        track_rms = float(np.sqrt(np.mean(x * x)))
+        if track_rms < 1e-5:
+            return None
+
+        # Slice into 10-second chunks (exact 50 frames @ 5 fps each)
+        chunks, means, stds, valid_5fps = [], [], [], []
+        for s0 in range(0, len(x), self.SEGMENT_SAMPLES):
+            seg = x[s0 : s0 + self.SEGMENT_SAMPLES]
+            n_seg = len(seg)
+            if n_seg < self.FRAME_SAMPLES // 2 and len(chunks) > 0:
+                break
+            m = float(np.mean(seg))
+            s = max(float(np.std(seg)), 1e-5)
+            norm = ((seg - m) / s).astype(np.float32)
+            if n_seg < self.SEGMENT_SAMPLES:
+                norm = np.pad(norm, (0, self.SEGMENT_SAMPLES - n_seg))
+            chunks.append(np.stack([norm, norm], axis=0))  # [2, L]
+            means.append(m)
+            stds.append(s)
+            valid_5fps.append(min(self.FRAMES_PER_SEG, max(1, (n_seg + self.FRAME_SAMPLES - 1) // self.FRAME_SAMPLES)))
+
+        if not chunks:
+            return None
+
+        rms_parts = []
+        idx = 0
+        while idx < len(chunks):
+            bs = min(self.batch_size, len(chunks) - idx)
+            batch_np = np.stack(chunks[idx : idx + bs], axis=0)
+            m_np = np.array(means[idx : idx + bs], dtype=np.float32)
+            s_np = np.array(stds[idx : idx + bs], dtype=np.float32)
+            rms_b = self._run_batch(batch_np, m_np, s_np)  # [B, 4, 50]
+            for j in range(bs):
+                vf = valid_5fps[idx + j]
+                rms_parts.append(rms_b[j, :, :vf].T)  # [vf, 4]
+            idx += bs
+
+        stem_rms = np.concatenate(rms_parts, axis=0)  # [T_5fps, 4] = [vocal, bass, drums, other]
+        if len(stem_rms) == 0 or float(np.max(stem_rms)) < max(1e-4, track_rms * 1e-3):
+            return None
+
+        # Align length cleanly to target_frames
+        aligned = np.zeros((target_frames, NUM_STEMS), dtype=np.float32)
+        n_copy = min(target_frames, len(stem_rms))
+        aligned[:n_copy] = stem_rms[:n_copy]
+        valid = np.zeros(target_frames, dtype=bool)
+        valid[:n_copy] = True
+
+        voc_r = aligned[:, 0]
+        bass_r = aligned[:, 1]
+        drums_r = aligned[:, 2]
+        other_r = aligned[:, 3]
+        instr_r = bass_r + drums_r + other_r
+        total_r = voc_r + instr_r + 1e-6
+
+        act = np.zeros((target_frames, NUM_STEMS), dtype=np.float32)
+        # Vocal share with noise floor (matches KittyTune VocalActivityAnalyzer / OnnxStemSeparator)
+        voc_floor = track_rms * 0.03
+        act[:, 0] = np.where(
+            voc_r < voc_floor,
+            0.0,
+            np.clip((voc_r / (voc_r + instr_r + 1e-6)) * 1.45, 0.0, 1.0),
+        )
+        # Track-relative 95th-percentile loudness for bass & drums (preserves quiet -> loud drops!)
+        floor_95 = 0.1 * float(np.percentile(total_r[valid], 95))
+        for stem_idx, arr in ((1, bass_r), (2, drums_r)):
+            ref = max(float(np.percentile(arr[valid], 95)), floor_95, 1e-9)
+            act[:, stem_idx] = np.clip(arr / ref, 0.0, 1.0)
+        act[:, 3] = np.clip((other_r / total_r) * 1.6, 0.0, 1.0)
+        act[~valid] = 0.0
+
+        if float(np.max(act)) < 1e-4:
+            return None
+        return act
+
+
 class ScnetOnnxTeacher:
     """
     Exact match to KittyTune's `OnnxStemSeparator.kt`:
-    - Resamples to 44 100 Hz, chunks up to SEGMENT_SAMPLES = 485 100 (~11.0s)
-    - Zero-mean, unit-std normalization per chunk
-    - Reflect-pads to PADDED_LEN = 490 496 (PAD = 2048 on left)
-    - Rectangular complex STFT (N_FFT = 4096, HOP = 1024, BINS = 2049, FRAMES = 476, * 1/64)
-    - Feeds 4D tensor `[1, 4, 2049, 476]` (L_re, L_im, R_re, R_im) to SCNet ONNX
-    - Reads 16 output planes (`drums` 0..3, `bass` 4..7, `other` 8..11, `vocals` 12..15)
-      and produces 5 fps `[vocal, bass, drums, other]` activity in [0, 1].
-    - Fails closed (returns None) if output is all-zeros on non-silent audio!
+    - Feeds 4D rectangular complex STFT `[1, 4, 2049, 476]` to SCNet ONNX
+    - Reads 16 output planes and produces 5 fps `[vocal, bass, drums, other]` activity in [0, 1].
     """
     TARGET_SR = 44100
     SEGMENT_SAMPLES = 485100
     N_FFT = 4096
     HOP = 1024
     PAD = N_FFT // 2
-    BINS = N_FFT // 2 + 1       # 2049
+    BINS = N_FFT // 2 + 1
     FRAMES = 476
-    PADDED_LEN = (FRAMES - 1) * HOP + N_FFT  # 490496
+    PADDED_LEN = (FRAMES - 1) * HOP + N_FFT
     INV_SQRT_N = 1.0 / 64.0
     VOC_BIN_START = 16
     VOC_BIN_END = 420
@@ -193,11 +358,12 @@ class ScnetOnnxTeacher:
             self.sess = session
         else:
             import onnxruntime as ort
-            self.sess = ort.InferenceSession(onnx_path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            self.sess = ort.InferenceSession(onnx_path, sess_options=so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
         inp = self.sess.get_inputs()[0]
         self.in_name = inp.name
         self.in_shape = list(inp.shape)
-        # Validate 4D spectral shape [*, 4, 2049, 476] right at startup (fail fast!)
         if len(self.in_shape) != 4:
             raise ValueError(f"SCNet ONNX must accept 4D spectrogram [1,4,2049,476], got {self.in_shape}")
         for dim_idx, expected in ((1, 4), (2, self.BINS), (3, self.FRAMES)):
@@ -207,7 +373,6 @@ class ScnetOnnxTeacher:
 
     @classmethod
     def reflect_pad(cls, src: np.ndarray) -> np.ndarray:
-        """Exact match to OnnxStemSeparator.reflectPad()."""
         dst = np.zeros(cls.PADDED_LEN, dtype=np.float32)
         n = len(src)
         if n == 0:
@@ -226,13 +391,10 @@ class ScnetOnnxTeacher:
 
     @classmethod
     def compute_complex_stft(cls, padded: np.ndarray) -> tuple:
-        """Exact rectangular STFT matching OnnxStemSeparator.computeComplexStft() -> (re, im) [2049, 476]."""
         strides = (padded.strides[0] * cls.HOP, padded.strides[0])
         frames = np.lib.stride_tricks.as_strided(padded, shape=(cls.FRAMES, cls.N_FFT), strides=strides)
-        spec = np.fft.rfft(frames, axis=1) * cls.INV_SQRT_N  # [476, 2049]
-        re = spec.real.T.astype(np.float32)                  # [2049, 476]
-        im = spec.imag.T.astype(np.float32)                  # [2049, 476]
-        return re, im
+        spec = np.fft.rfft(frames, axis=1) * cls.INV_SQRT_N
+        return spec.real.T.astype(np.float32), spec.imag.T.astype(np.float32)
 
     def extract_activity_5fps(self, mono: np.ndarray, sr: int, target_frames: int):
         x = np.asarray(mono, dtype=np.float32)
@@ -246,7 +408,6 @@ class ScnetOnnxTeacher:
 
         act = np.zeros((target_frames, NUM_STEMS), dtype=np.float32)
         counts = np.zeros(target_frames, dtype=np.float32)
-        # absolute [bass, drums, total] RMS: shares alone cannot show a quiet -> loud drop
         level = np.zeros((target_frames, 3), dtype=np.float64)
         frame_sec = self.HOP / float(self.TARGET_SR)
         ran_any = False
@@ -261,7 +422,6 @@ class ScnetOnnxTeacher:
             norm = ((seg - mean) / std).astype(np.float32)
             padded = self.reflect_pad(norm)
             re_l, im_l = self.compute_complex_stft(padded)
-            # Mono -> duplicate L into R planes: [1, 4, 2049, 476]
             mix_spec = np.stack([re_l, im_l, re_l, im_l], axis=0)[None, :, :, :].astype(np.float32)
 
             out = self.sess.run(None, {self.in_name: mix_spec})[0]
@@ -269,23 +429,16 @@ class ScnetOnnxTeacher:
             ran_any = True
 
             valid_frames = min(self.FRAMES, max(1, (seg_len + self.HOP - 1) // self.HOP))
-            # Power per stem per STFT frame (average L+R planes)
             d_pwr = raw[0] ** 2 + raw[1] ** 2 + raw[2] ** 2 + raw[3] ** 2
             b_pwr = raw[4] ** 2 + raw[5] ** 2 + raw[6] ** 2 + raw[7] ** 2
             o_pwr = raw[8] ** 2 + raw[9] ** 2 + raw[10] ** 2 + raw[11] ** 2
             v_pwr = raw[12] ** 2 + raw[13] ** 2 + raw[14] ** 2 + raw[15] ** 2
 
-            # Match OnnxStemSeparator.kt frequency bands & RMS scaling
             voc_rms = np.sqrt(np.sum(v_pwr[self.VOC_BIN_START : self.VOC_BIN_END + 1, :valid_frames], axis=0)) * std
             instr_mid_rms = np.sqrt(
-                np.sum(
-                    (o_pwr + d_pwr + b_pwr)[self.VOC_BIN_START : self.VOC_BIN_END + 1, :valid_frames],
-                    axis=0,
-                )
+                np.sum((o_pwr + d_pwr + b_pwr)[self.VOC_BIN_START : self.VOC_BIN_END + 1, :valid_frames], axis=0)
             ) * std
-            bass_rms = np.sqrt(
-                np.sum(b_pwr[self.BASS_BIN_START : self.BASS_BIN_END + 1, :valid_frames], axis=0)
-            ) * std
+            bass_rms = np.sqrt(np.sum(b_pwr[self.BASS_BIN_START : self.BASS_BIN_END + 1, :valid_frames], axis=0)) * std
             drums_rms = np.sqrt(np.sum(d_pwr[2:, :valid_frames], axis=0)) * std
             other_rms = np.sqrt(np.sum(o_pwr[2:, :valid_frames], axis=0)) * std
             total_rms = voc_rms + bass_rms + drums_rms + other_rms + 1e-6
@@ -314,12 +467,10 @@ class ScnetOnnxTeacher:
             return None
         act[valid] /= counts[valid, None]
         level[valid] /= counts[valid, None]
-        # bass/drums = loudness relative to this track's loud parts (floor: 10% of the full mix)
         floor = 0.1 * np.percentile(level[valid, 2], 95)
         for col, stem in ((0, 1), (1, 2)):
             ref = max(float(np.percentile(level[valid, col], 95)), float(floor), 1e-9)
             act[:, stem] = np.clip(level[:, col] / ref, 0.0, 1.0)
-        # Fail closed if SCNet produced all-zero activity on non-silent audio!
         if float(np.max(act)) < 1e-4:
             return None
         return act
@@ -363,10 +514,7 @@ def build_linkseg_htk_mel_filterbank(
     fmin: float = 0.0,
     fmax: float = 11025.0,
 ) -> np.ndarray:
-    """
-    Exact match (< 6e-6 float32 diff) to `MEL_OFFSETS / MEL_BINS / MEL_VALUES` in KittyTune's
-    `OnnxSectionTracker.kt`: HTK mel scale, unit-peak triangular filters (area_norm=False).
-    """
+    """Exact match (< 6e-6 float32 diff) to `MEL_VALUES` in KittyTune's `OnnxSectionTracker.kt`."""
     m0 = 2595.0 * math.log10(1.0 + fmin / 700.0)
     m1 = 2595.0 * math.log10(1.0 + fmax / 700.0)
     m_pts = np.linspace(m0, m1, n_mels + 2, dtype=np.float64)
@@ -380,14 +528,7 @@ def build_linkseg_htk_mel_filterbank(
 
 
 class LinkSegOnnxTeacher:
-    """
-    Exact match to KittyTune's `OnnxSectionTracker.kt`:
-    - 22 050 Hz mono, beat-centered 16 382-sample window with edge clamping (`coerceIn(0, lastIdx)`)
-    - 64x64 HTK unit-peak power-mel patch (`10 * log10(max(power, 1e-10))`)
-    - Feeds 4D tensor `[N, 1, 64, 64]` to `linkseg_7c.onnx`
-    - Outputs class indices in exact `Label` order:
-      (0:silence, 1:verse, 2:chorus, 3:intro, 4:outro, 5:instrumental, 6:bridge)
-    """
+    """Exact match to KittyTune's `OnnxSectionTracker.kt`: [N, 1, 64, 64] HTK unit-peak mel patches."""
     TARGET_SR = 22050
     HOP = 256
     N_FFT = 1024
@@ -401,7 +542,9 @@ class LinkSegOnnxTeacher:
             self.sess = session
         else:
             import onnxruntime as ort
-            self.sess = ort.InferenceSession(onnx_path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            self.sess = ort.InferenceSession(onnx_path, sess_options=so, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
         self.in_name = self.sess.get_inputs()[0].name
         out_names = [o.name.lower() for o in self.sess.get_outputs()]
         self.bound_idx = out_names.index("bound") if "bound" in out_names else 0
@@ -412,13 +555,11 @@ class LinkSegOnnxTeacher:
         self.hann = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(self.N_FFT, dtype=np.float64) / float(self.N_FFT))
 
     def compute_mel_patch(self, pcm22k: np.ndarray, center_sample: int) -> np.ndarray:
-        """Exact match to OnnxSectionTracker.kt lines 223-292 -> float32 [64, 64]."""
         last_idx = len(pcm22k) - 1
         idx = np.clip(np.arange(self.WINDOW_SAMPLES) + (center_sample - self.HALF_WINDOW), 0, last_idx)
         win_buf = pcm22k[idx].astype(np.float64)
 
         half_fft = self.N_FFT // 2
-        # Reflect indices matching Kotlin lines 270-275
         out = np.zeros((self.MEL_SIZE, self.MEL_SIZE), dtype=np.float32)
         s_offsets = np.arange(self.N_FFT)
         for frame in range(self.MEL_SIZE):
@@ -450,7 +591,6 @@ class LinkSegOnnxTeacher:
         if n < 4:
             return None, None
 
-        # Exact input shape [N, 1, 64, 64] matching OnnxSectionTracker.kt line 237!
         patches = np.stack(
             [self.compute_mel_patch(x, int(math.floor(float(bt) * self.TARGET_SR))) for bt in sel_beats],
             axis=0,
@@ -464,7 +604,6 @@ class LinkSegOnnxTeacher:
         bound = b_raw[: n - 1]
         logits = l_raw[: n * NUM_SECTIONS].reshape(n, NUM_SECTIONS)
 
-        # Normalize boundary activations to [0, 1]
         if float(np.min(bound)) < -0.05:
             bound_prob = 1.0 / (1.0 + np.exp(-np.clip(bound, -20.0, 20.0)))
         else:
