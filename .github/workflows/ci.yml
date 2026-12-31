@@ -1,5 +1,9 @@
-name: CI — KittyNet-Lite Unit Tests
-on: [push, pull_request]
+name: CI - KittyNet-Lite Unit Tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -9,4 +13,4 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install torch numpy scipy --index-url https://download.pytorch.org/whl/cpu
-      - run: python3 tests/test_kittynet_lite.py
+      - run: PYTHONPATH=. python3 tests/test_kittynet_lite.py
