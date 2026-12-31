@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kittynet.config import FPS, COARSE_STRIDE, NUM_STEMS, NUM_STYLE_TAGS
 from kittynet.mel import compute_log_mel, augment_soundcloud_audio, time_stretch_simple
 from kittynet.dataset import deterministic_split, times_to_soft_targets, write_sample_to_tar
+from kittynet.jamendo import iter_jamendo
 from kittynet.teachers import (
     BeatThisTeacher,
     ScnetOnnxTeacher,
@@ -125,52 +126,16 @@ def label_one_track(
 
 def iter_audio_stream(args, license_map: dict):
     if args.stream_hf_dataset:
-        import datasets as hf_datasets
-        load_kwargs = {"split": args.hf_split, "streaming": True}
-        # datasets 2.x requires trust_remote_code=True for script-backed datasets like rkstgr/mtg-jamendo
-        major_ver = int(hf_datasets.__version__.split(".")[0])
-        if major_ver < 3:
-            load_kwargs["trust_remote_code"] = True
-        try:
-            ds = hf_datasets.load_dataset(args.stream_hf_dataset, **load_kwargs)
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to stream {args.stream_hf_dataset} with datasets=={hf_datasets.__version__}: {e}\n"
-                "Hint: for script-backed datasets like rkstgr/mtg-jamendo, pin `pip install datasets==2.21.0` "
-                "or pass a Parquet HF audio dataset / local --input_dir."
-            ) from e
-
-        skip_n = args.shard_index * args.tracks_per_shard
-        yielded = 0
-        checked_license_col = False
-        for idx, row in enumerate(ds):
-            if idx < skip_n:
-                continue
-            if yielded >= args.tracks_per_shard:
-                break
-            tid_raw = str(row.get("track_id") or row.get("id") or f"hf_{idx}")
-            tid_norm = tid_raw.removeprefix("track_")
+        if args.stream_hf_dataset != "rkstgr/mtg-jamendo":
+            raise RuntimeError("Only rkstgr/mtg-jamendo is supported; use --input_dir for your own audio")
+        if args.cc_commercial_only and not license_map:
+            raise RuntimeError("--cc_commercial_only needs --jamendo_licenses_tsv: the dataset has no license column")
+        for tid, mono, sr, row in iter_jamendo(args.hf_split, args.shard_index, args.tracks_per_shard):
             if args.cc_commercial_only:
-                if not checked_license_col:
-                    checked_license_col = True
-                    if "license" not in row and not license_map:
-                        raise RuntimeError(
-                            f"FAIL-FAST: --cc_commercial_only was requested, but `{args.stream_hf_dataset}` "
-                            "rows have NO `license` column and --jamendo_licenses_tsv was not provided! "
-                            "Refusing to silently pass unverified NC tracks."
-                        )
-                lic = str(row.get("license") or license_map.get(tid_norm) or "").lower()
-                if not lic or "nc" in lic or "nd" in lic:
+                lic = str(license_map.get(tid) or "").lower()
+                if not lic or "nc" in lic.split("licenses/")[-1] or "nd" in lic.split("licenses/")[-1]:
                     continue
-            aud = row.get("audio")
-            if aud is None:
-                continue
-            arr = np.asarray(aud["array"], dtype=np.float32)
-            mono = arr.mean(axis=1) if arr.ndim == 2 else arr
-            sr = int(aud["sampling_rate"])
-            tags = collect_row_tags(row)
-            yield tid_raw, mono, sr, tags
-            yielded += 1
+            yield tid, mono, sr, collect_row_tags(row)
     else:
         import soundfile as sf
         files = sorted([f for f in Path(args.input_dir).rglob("*") if f.suffix.lower() in {".mp3", ".wav", ".flac", ".ogg", ".m4a"}])
