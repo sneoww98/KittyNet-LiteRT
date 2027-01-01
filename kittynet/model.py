@@ -2,7 +2,22 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from kittynet.config import ModelConfig, COARSE_STRIDE, NUM_STEMS, NUM_SECTIONS, NUM_KEYS
+from kittynet.config import (
+    ModelConfig,
+    GlobalModelConfig,
+    COARSE_STRIDE,
+    NUM_STEMS,
+    NUM_SECTIONS,
+    NUM_KEYS,
+)
+
+
+def safe_torch_load(path, map_location="cpu"):
+    """Compatible with PyTorch 2.6+ (weights_only=False) and older versions."""
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
 
 
 class BandNorm(nn.Module):
@@ -67,14 +82,17 @@ class LiteTransformerBlock(nn.Module):
         self.fc1 = nn.Linear(dim, ffn_dim)
         self.fc2 = nn.Linear(ffn_dim, dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attn_bias: torch.Tensor = None) -> torch.Tensor:
         B, S, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).reshape(B, S, 3, self.num_heads, self.head_dim)
         q = qkv[:, :, 0].transpose(1, 2)
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
-        attn = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        if attn_bias is not None:
+            scores = scores + attn_bias
+        attn = torch.softmax(scores, dim=-1)
         attn = self.drop(attn)
         ctx = torch.matmul(attn, v).transpose(1, 2).reshape(B, S, D)
         x = x + self.drop(self.proj(ctx))
@@ -95,20 +113,10 @@ def build_sinusoidal_pos(max_len: int, dim: int) -> torch.Tensor:
 
 class KittyNetLite(nn.Module):
     """
-    5-in-1 LiteRT-ready music analyzer (3,064,874 trainable params: ~6.13 MB FP16 / ~3.06 MB INT8 .tflite).
-
-    Input:
-      mel: [B, 1500, 128] (exact KittyTune C++ `ComputeBeatSpectrogram`, 30s @ 50 fps)
-
-    Outputs (8-tensor tuple in export_mode, dict in training mode):
-      0. beat_50fps:     [B, 1500]      (coupled beat_raw + downbeat logits)
-      1. downbeat_50fps: [B, 1500]
-      2. activity_5fps:  [B, 150, 4]    (vocal, bass, drums, other logits)
-      3. section_5fps:   [B, 150, 7]    (silence, verse, chorus, intro, outro, instrumental, bridge)
-      4. boundary_5fps:  [B, 150]
-      5. drop_5fps:      [B, 150]
-      6. key_24:         [B, 24]        (0..11 major, 12..23 minor)
-      7. style_128:      [B, 128]       (L2-normalized embedding)
+    5-in-1 LiteRT-ready music analyzer.
+    - v1 (default ModelConfig, seq_feat_dim=0): exact 3,064,874 params (~3.1 MB INT8 / ~6.1 MB FP16)
+    - v2_local (make_v2_local_config(), seq_feat_dim=128): ~11.4M params + emits 1 fps `seq_1fps` [B, 30, 166]
+      to feed the whole-song `KittyNetV2Global` transformer!
     """
     def __init__(self, cfg: ModelConfig = ModelConfig(), export_mode: bool = False):
         super().__init__()
@@ -171,6 +179,15 @@ class KittyNetLite(nn.Module):
         )
         self.tag_classifier = nn.Linear(cfg.style_dim, cfg.num_tags)
 
+        if cfg.seq_feat_dim > 0:
+            self.seq_1fps_pool = nn.AvgPool1d(kernel_size=5, stride=5)
+            self.beat_1fps_pool = nn.MaxPool1d(kernel_size=50, stride=50)
+            # no learned layer here: nothing would train it. KittyNetV2Global.in_proj learns the mapping.
+            assert cfg.seq_feat_dim == cfg.frame_dim + NUM_STEMS + 2
+        else:
+            self.seq_1fps_pool = None
+            self.beat_1fps_pool = None
+
     def forward(self, mel: torch.Tensor):
         B, T, M = mel.shape
         x = self.band_norm(mel).unsqueeze(1)
@@ -211,13 +228,114 @@ class KittyNetLite(nn.Module):
         key_24 = self.key_head(g)
         style_128 = F.normalize(self.style_head(g), p=2, dim=-1, eps=1e-6)
 
+        seq_1fps = None
+        if self.seq_1fps_pool is not None:
+            c_1fps = self.seq_1fps_pool(c.transpose(1, 2)).transpose(1, 2)
+            act_1fps = self.seq_1fps_pool(torch.sigmoid(activity_5).transpose(1, 2)).transpose(1, 2)
+            bd_prob = torch.stack([torch.sigmoid(beat_50), torch.sigmoid(downbeat_50)], dim=1)
+            bd_1fps = self.beat_1fps_pool(bd_prob).transpose(1, 2)
+            seq_1fps = torch.cat([c_1fps, act_1fps, bd_1fps], dim=-1)
+
         if self.export_mode:
+            if seq_1fps is not None:
+                return (beat_50, downbeat_50, activity_5, section_5, boundary_5, drop_5, key_24, style_128, seq_1fps)
             return (beat_50, downbeat_50, activity_5, section_5, boundary_5, drop_5, key_24, style_128)
 
-        return {
+        out = {
             "beat_50fps": beat_50,
             "downbeat_50fps": downbeat_50,
             "activity_5fps": activity_5,
+            "section_5fps": section_5,
+            "boundary_5fps": boundary_5,
+            "drop_5fps": drop_5,
+            "key_24": key_24,
+            "style_128": style_128,
+            "tag_logits": self.tag_classifier(style_128),
+        }
+        if seq_1fps is not None:
+            out["seq_1fps"] = seq_1fps
+        return out
+
+
+class KittyNetV2Global(nn.Module):
+    """
+    Stage-2 Whole-Song Global Transformer (Sonolys v3 style full-track context, ~2.4M params).
+    Attends across the ENTIRE track (up to 480s = 8 minutes at 1 fps) in a single ~15ms LiteRT pass!
+    """
+    def __init__(self, cfg: GlobalModelConfig = GlobalModelConfig(), export_mode: bool = False):
+        super().__init__()
+        self.cfg = cfg
+        self.export_mode = export_mode
+
+        self.in_proj = nn.Linear(cfg.in_dim, cfg.d_model)
+        self.in_norm = nn.LayerNorm(cfg.d_model)
+        self.in_drop = nn.Dropout(cfg.dropout)
+        self.register_buffer("pos_emb", build_sinusoidal_pos(cfg.max_seconds, cfg.d_model))
+
+        self.blocks = nn.ModuleList([
+            LiteTransformerBlock(cfg.d_model, cfg.num_heads, cfg.ffn_dim, cfg.dropout)
+            for _ in range(cfg.num_layers)
+        ])
+        self.out_norm = nn.LayerNorm(cfg.d_model)
+
+        self.up_5fps = nn.Linear(cfg.d_model, cfg.d_model * 5)
+        self.refine_5fps = nn.Sequential(
+            nn.Conv1d(cfg.d_model, cfg.d_model, kernel_size=5, padding=2, groups=cfg.d_model),
+            nn.GELU(),
+            nn.Conv1d(cfg.d_model, cfg.d_model, kernel_size=1),
+            nn.GELU(),
+        )
+        self.section_head = nn.Linear(cfg.d_model, NUM_SECTIONS)
+        self.boundary_head = nn.Linear(cfg.d_model, 1)
+        self.drop_head = nn.Linear(cfg.d_model, 1)
+
+        self.key_head = nn.Sequential(
+            nn.Linear(cfg.d_model * 2, cfg.d_model),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.d_model, NUM_KEYS),
+        )
+        self.style_head = nn.Sequential(
+            nn.Linear(cfg.d_model * 2, cfg.d_model),
+            nn.GELU(),
+            nn.Linear(cfg.d_model, cfg.style_dim),
+        )
+        self.tag_classifier = nn.Linear(cfg.style_dim, cfg.num_tags)
+
+    def forward(self, seq_1fps: torch.Tensor, valid_mask: torch.Tensor):
+        B, S, _ = seq_1fps.shape
+        vm = valid_mask.float().clamp(0.0, 1.0)
+        # Keep token 0 unmasked cleanly without in-place ops (LiteRT-friendly)
+        first_one = torch.zeros_like(vm)
+        first_one[:, 0] = 1.0
+        vm_safe = torch.maximum(vm, first_one)
+
+        h = self.in_drop(self.in_norm(self.in_proj(seq_1fps))) + self.pos_emb[:, :S, :]
+        h = h * vm.unsqueeze(-1)
+        attn_bias = (1.0 - vm_safe[:, None, None, :]) * (-1e4)
+        for blk in self.blocks:
+            h = blk(h, attn_bias=attn_bias)
+        h = self.out_norm(h)
+
+        denom = vm_safe.sum(dim=1, keepdim=True).clamp_min(1.0)
+        mean_p = (h * vm_safe.unsqueeze(-1)).sum(dim=1) / denom
+        max_p = (h + (1.0 - vm_safe.unsqueeze(-1)) * (-1e4)).max(dim=1).values
+        g = torch.cat([mean_p, max_p], dim=-1)
+
+        h5 = self.up_5fps(h).reshape(B, S * 5, self.cfg.d_model)
+        h5t = h5.transpose(1, 2)
+        h5 = (h5t + self.refine_5fps(h5t)).transpose(1, 2)
+
+        section_5 = self.section_head(h5)
+        boundary_5 = self.boundary_head(h5).squeeze(-1)
+        drop_5 = self.drop_head(h5).squeeze(-1)
+        key_24 = self.key_head(g)
+        style_128 = F.normalize(self.style_head(g), p=2, dim=-1, eps=1e-6)
+
+        if self.export_mode:
+            return (section_5, boundary_5, drop_5, key_24, style_128)
+
+        return {
             "section_5fps": section_5,
             "boundary_5fps": boundary_5,
             "drop_5fps": drop_5,

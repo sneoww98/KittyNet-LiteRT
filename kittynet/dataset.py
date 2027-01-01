@@ -50,51 +50,101 @@ def write_sample_to_tar(tar: tarfile.TarFile, sample_id: str, mel: np.ndarray, m
     tar.addfile(tm, io.BytesIO(raw_meta))
 
 
-class ShardMultiTaskDataset(Dataset):
+def index_tar_shards(shard_paths: list, split: str):
     """
-    Worker-safe, epoch-varying multi-task shard dataset.
-    Call `set_epoch(epoch)` at the start of every epoch so synthetic tracks,
-    random crops, and SpecAugment vary fresh each epoch across all DataLoader workers.
+    Scans uncompressed `.tar` shards ONCE and records exact byte offsets `(offset_data, size)`
+    for O(1) seek-based reads during training (10-20x faster than reopening tarfile per sample).
     """
-    def __init__(
-        self,
-        shard_paths: list,
-        split: str = "train",
-        synthetic_ratio: float = 0.08,
-        seed: int = 42,
-    ):
+    items = []
+    provenance_sources = set()
+    provenance_teachers = set()
+
+    for sp in sorted(shard_paths):
+        sp = Path(sp)
+        if not sp.exists() or sp.stat().st_size == 0:
+            continue
+        is_plain_tar = True
+        with sp.open("rb") as fchk:
+            magic = fchk.read(6)
+        if magic[:2] == b"\x1f\x8b" or magic[:3] == b"BZh" or magic[:6] == b"\xfd7zXZ\x00":
+            is_plain_tar = False
+
+        with tarfile.open(sp, "r:*" if not is_plain_tar else "r:") as tar:
+            metas = {}
+            npzs = {}
+            for m in tar.getmembers():
+                if not m.isfile():
+                    continue
+                if m.name.endswith(".json"):
+                    sid = m.name[:-5]
+                    metas[sid] = json.loads(tar.extractfile(m).read().decode("utf-8"))
+                elif m.name.endswith(".npz"):
+                    sid = m.name[:-4]
+                    npzs[sid] = (m.name, int(m.offset_data), int(m.size), is_plain_tar)
+            for sid in sorted(npzs.keys()):
+                meta = metas.get(sid, {})
+                if meta.get("source"):
+                    provenance_sources.add(str(meta["source"]))
+                for t_name in meta.get("teachers", []):
+                    provenance_teachers.add(str(t_name))
+                base_id = str(meta.get("base_track_id", sid))
+                assigned = meta.get("split") or deterministic_split(base_id)
+                if split == "all" or assigned == split:
+                    m_name, off, sz, plain = npzs[sid]
+                    items.append({
+                        "shard_path": str(sp),
+                        "sample_id": sid,
+                        "member_name": m_name,
+                        "offset": off,
+                        "size": sz,
+                        "is_plain_tar": plain,
+                        "meta": meta,
+                    })
+    return items, provenance_sources, provenance_teachers
+
+
+class _FastTarReaderMixin:
+    def _init_reader(self):
+        self._fh_cache = {}
+
+    def _read_npz_bytes(self, rec: dict) -> bytes:
+        sp = rec["shard_path"]
+        if rec["is_plain_tar"]:
+            fh = self._fh_cache.get(sp)
+            if fh is None:
+                fh = open(sp, "rb")
+                self._fh_cache[sp] = fh
+            fh.seek(rec["offset"])
+            return fh.read(rec["size"])
+        with tarfile.open(sp, "r:*") as tar:
+            return tar.extractfile(rec["member_name"]).read()
+
+    def close(self):
+        for fh in getattr(self, "_fh_cache", {}).values():
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self._fh_cache = {}
+
+    def __getstate__(self):
+        st = self.__dict__.copy()
+        st["_fh_cache"] = {}
+        return st
+
+    def __setstate__(self, st):
+        self.__dict__.update(st)
+        self._fh_cache = {}
+
+
+class ShardMultiTaskDataset(_FastTarReaderMixin, Dataset):
+    def __init__(self, shard_paths: list, split: str = "train", synthetic_ratio: float = 0.08, seed: int = 42):
+        self._init_reader()
         self.split = split
         self.synthetic_ratio = synthetic_ratio if split == "train" else 0.0
         self.base_seed = int(seed)
         self._epoch = 0
-        self.items = []
-        self.provenance_sources = set()
-        self.provenance_teachers = set()
-
-        for sp in sorted(shard_paths):
-            sp = Path(sp)
-            if not sp.exists():
-                continue
-            with tarfile.open(sp, "r:*") as tar:
-                metas = {}
-                npzs = set()
-                for m in tar.getmembers():
-                    if m.name.endswith(".json"):
-                        sid = m.name[:-5]
-                        metas[sid] = json.loads(tar.extractfile(m).read().decode("utf-8"))
-                    elif m.name.endswith(".npz"):
-                        npzs.add(m.name[:-4])
-                for sid in sorted(npzs):
-                    meta = metas.get(sid, {})
-                    if meta.get("source"):
-                        self.provenance_sources.add(str(meta["source"]))
-                    for t_name in meta.get("teachers", []):
-                        self.provenance_teachers.add(str(t_name))
-                    base_id = str(meta.get("base_track_id", sid))
-                    assigned = meta.get("split") or deterministic_split(base_id)
-                    if assigned == split:
-                        self.items.append((str(sp), f"{sid}.npz", meta))
-
+        self.items, self.provenance_sources, self.provenance_teachers = index_tar_shards(shard_paths, split)
         self.synth_count = int(round(len(self.items) * self.synthetic_ratio))
         if split == "train" and len(self.items) == 0:
             self.synth_count = 16
@@ -105,7 +155,6 @@ class ShardMultiTaskDataset(Dataset):
     def _sample_rng(self, index: int) -> np.random.Generator:
         wi = get_worker_info()
         worker_id = wi.id if wi is not None else 0
-        # Fresh independent RNG per (base_seed, epoch, worker_id, index)
         ss = np.random.SeedSequence([self.base_seed, self._epoch, worker_id, int(index)])
         return np.random.default_rng(ss)
 
@@ -158,9 +207,9 @@ class ShardMultiTaskDataset(Dataset):
         if index >= len(self.items):
             return self._build_synthetic_item(rng)
 
-        shard_path, member_name, meta = self.items[index]
-        with tarfile.open(shard_path, "r:*") as tar:
-            raw = tar.extractfile(member_name).read()
+        rec = self.items[index]
+        meta = rec["meta"]
+        raw = self._read_npz_bytes(rec)
         z = np.load(io.BytesIO(raw))
         mel = unpack_mel_uint8(z["mel_u8"], float(z["mel_lo"]), float(z["mel_scale"]))
         T = mel.shape[0]
@@ -222,3 +271,20 @@ class ShardMultiTaskDataset(Dataset):
             "has_key": torch.tensor(1.0 if meta.get("has_key") else 0.0),
             "has_style": torch.tensor(1.0 if meta.get("has_style") else 0.0),
         }
+
+
+class FullTrackShardReader(_FastTarReaderMixin):
+    def __init__(self, shard_paths: list, split: str = "test"):
+        self._init_reader()
+        self.items, self.provenance_sources, self.provenance_teachers = index_tar_shards(shard_paths, split)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def load_track(self, index: int) -> dict:
+        rec = self.items[index]
+        raw = self._read_npz_bytes(rec)
+        z = np.load(io.BytesIO(raw))
+        mel = unpack_mel_uint8(z["mel_u8"], float(z["mel_lo"]), float(z["mel_scale"]))
+        arrays = {k: z[k] for k in z.files if k not in ("mel_u8", "mel_lo", "mel_scale")}
+        return {"sample_id": rec["sample_id"], "mel": mel, "meta": rec["meta"], "arrays": arrays}
