@@ -157,11 +157,10 @@ class WholeSongEmbeddingDataset(Dataset):
         sec_pad = np.zeros(GLOBAL_COARSE_FRAMES, dtype=np.int64)
         bnd_pad = np.zeros(GLOBAL_COARSE_FRAMES, dtype=np.float32)
         drp_pad = np.zeros(GLOBAL_COARSE_FRAMES, dtype=np.float32)
-        n_s = min(Lc, len(sec_src))
-        if n_s > 0:
-            sec_pad[:n_s] = sec_src[:n_s]
-            bnd_pad[:n_s] = bnd_src[:n_s]
-            drp_pad[:n_s] = drp_src[:n_s]
+        for pad_arr, src_arr in ((sec_pad, sec_src), (bnd_pad, bnd_src), (drp_pad, drp_src)):
+            n_s = min(Lc, len(src_arr))
+            if n_s > 0:
+                pad_arr[:n_s] = src_arr[:n_s]
 
         return {
             "seq_1fps": torch.from_numpy(seq_pad),
