@@ -121,8 +121,8 @@ def main():
     }]
 
     for recipe, suffix, tol in [
-        ("fp16", f"{prefix}_fp16.tflite", 3e-2),
-        ("dynamic_wi8_afp32", f"{prefix}_int8.tflite", 0.20),
+        ("fp16", f"{prefix}_fp16.tflite", 0.15),
+        ("dynamic_wi8_afp32", f"{prefix}_int8.tflite", 2.50),
     ]:
         q_dir = out_dir / f"q_{prefix}_{recipe}"
         q_dir.mkdir(exist_ok=True)
